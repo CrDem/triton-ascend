@@ -22,6 +22,8 @@
  */
 
 #include "ascend/include/TritonToLinalg/TritonOpConverter.h"
+#include "ascend/include/TritonMemoryAccess/MemoryAccessTags.h"
+#include "ascend/include/TritonToGraph/BlockBatching/ElementwiseModels.h"
 #include "ascend/include/TritonToLinalg/MaskAnalysis.h"
 #include "ascend/include/TritonToLinalg/TritonToLinalgPass.h"
 #include "ascend/include/Utils/DebugUtils.h"
@@ -50,7 +52,6 @@
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/MemRef/Transforms/Passes.h"
-#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Matchers.h"
@@ -144,6 +145,10 @@ TransposeConverter::matchAndRewrite(triton::TransOp op, OpAdaptor adaptor,
   auto src = adaptor.getSrc();
   auto res = ConverterUtils::getTransposedValue(src, op.getLoc(), rewriter,
                                                 op.getOrder());
+  if (auto marker =
+          op->getAttr(triton::memory_access::ImplicitLoadPermuteTransAttr))
+    res.getDefiningOp()->setAttr(
+        triton::memory_access::ImplicitLoadPermuteTransAttr, marker);
   rewriter.replaceOp(op, res);
   return success();
 }
@@ -393,9 +398,42 @@ LogicalResult PreciseDivConverter::matchAndRewrite(
   return success();
 }
 
+static bool canOverwriteRowSuffix(arith::SelectOp op, const MaskState &mask,
+                                  ArrayRef<int64_t> shape) {
+  // A private fill can receive the active rows, releasing the computed
+  // tile after the copy. Prefer overwriting the computed tile only when
+  // other uses need the original fill.
+  if (op.getFalseValue().hasOneUse())
+    return false;
+
+  Operation *producer = op.getTrueValue().getDefiningOp();
+  auto constant = op.getFalseValue().getDefiningOp<arith::ConstantOp>();
+  if (!producer || !producer->hasTrait<OpTrait::Elementwise>() ||
+      !op.getTrueValue().hasOneUse() || !constant ||
+      !isa<SplatElementsAttr>(constant.getValue()))
+    return false;
+
+  // The complement of a head mask is a single row suffix only if every
+  // trailing dimension is covered in full.
+  if (shape.size() < 2 || llvm::is_contained(shape, ShapedType::kDynamic) ||
+      getConstantIntValue(mask.dims.front()))
+    return false;
+  for (size_t i = 1; i < shape.size(); ++i)
+    if (!isConstantIntValue(mask.dims[i], shape[i]))
+      return false;
+  return true;
+}
+
 LogicalResult
 SelectCanonicalizer::matchAndRewrite(arith::SelectOp op,
                                      PatternRewriter &rewriter) const {
+  // A batch safety select sanitizes inputs before a potentially undefined
+  // operation. Keep that ordering while allowing elementwise fusion; the
+  // slice/insert form materializes a filled tensor and a UB-to-UB copy even
+  // for a fully active group. Ordinary structured selects are unchanged.
+  if (op->hasAttr(mlir::triton::cfg::kBatchSafeInputAttr))
+    return failure();
+
   auto loc = op.getLoc();
 
   // 0. Shortcut for scalars and bool type
@@ -448,12 +486,21 @@ SelectCanonicalizer::matchAndRewrite(arith::SelectOp op,
 
   // 3. Slice and insert out the masked part
   if (maskPos == MaskPosition::Head) {
-    // Slice out the masked part of true tensor
-    auto extractSliceOp = mstate.getExtractSlice(trueTensor, loc, rewriter);
-
-    // Insert out the sliced true tensor into false tensor
+    Value source = trueTensor;
+    Value dest = falseTensor;
+    if (useDirectSelectSlices &&
+        canOverwriteRowSuffix(op, mstate, tensorShape)) {
+      // Keep the computed rows in place. A full tile has no false rows to copy.
+      source = falseTensor;
+      dest = trueTensor;
+      mstate.offsets.front() = mstate.dims.front();
+      mstate.dims.front() =
+          subOpFoldResult(rewriter.getIndexAttr(tensorShape.front()),
+                          mstate.offsets.front(), loc, rewriter);
+    }
+    auto extractSliceOp = mstate.getExtractSlice(source, loc, rewriter);
     auto insertSliceOp =
-        mstate.getInsertSlice(extractSliceOp, falseTensor, loc, rewriter);
+        mstate.getInsertSlice(extractSliceOp, dest, loc, rewriter);
 
     LLVM_DEBUG({
       llvm::dbgs() << "  -> Created ExtractSlice: "
@@ -618,7 +665,6 @@ BitcastCanonicalizer::matchAndRewrite(triton::BitcastOp bitcastOp,
   if (castBitwidth == 1)
     castBitwidth = 8;
   if (origBitwidth != castBitwidth) {
-    bitcastOp.emitError() << "Casting pointers with unmatched bitwidth!\n";
     return failure();
   }
 
@@ -674,6 +720,32 @@ BitcastCanonicalizer::matchAndRewrite(triton::BitcastOp bitcastOp,
   return failure();
 }
 
+// arith.truncf's generic constant folder does not interpret enable_saturate.
+static TypedAttr foldNativeFp8Constant(Value input, FloatType dstType) {
+  auto constant = input.getDefiningOp<arith::ConstantOp>();
+  if (!constant)
+    return {};
+
+  const auto &semantics = dstType.getFloatSemantics();
+  auto convert = [&](APFloat value) {
+    if (value.isNaN())
+      return APFloat::getZero(semantics);
+    bool negative = value.isNegative();
+    bool losesInfo;
+    value.convert(semantics, APFloat::rmNearestTiesToEven, &losesInfo);
+    if (!value.isFinite())
+      return APFloat::getLargest(semantics, negative);
+    return value;
+  };
+  if (auto scalar = dyn_cast<FloatAttr>(constant.getValue()))
+    return FloatAttr::get(dstType, convert(scalar.getValue()));
+  if (auto dense = dyn_cast<DenseFPElementsAttr>(constant.getValue()))
+    return dense.mapValues(dstType, [&](const APFloat &value) {
+      return convert(value).bitcastToAPInt();
+    });
+  return {};
+}
+
 LogicalResult
 FpToFpCanonicalizer::matchAndRewrite(triton::FpToFpOp op,
                                      PatternRewriter &rewriter) const {
@@ -681,6 +753,9 @@ FpToFpCanonicalizer::matchAndRewrite(triton::FpToFpOp op,
   Value input = op.getSrc();
   auto resultType = op.getResult().getType();
 
+  if (isa<HiFloat8Type>(getElementTypeOrSelf(input.getType())) ||
+      isa<HiFloat8Type>(getElementTypeOrSelf(resultType)))
+    return failure();
   // Check if rounding mode is specified
   auto roundingMode = op.getRounding();
   if (roundingMode.has_value() &&
@@ -742,8 +817,19 @@ FpToFpCanonicalizer::matchAndRewrite(triton::FpToFpOp op,
     rewriter.replaceOp(op, truncOp.getResult());
   } else if (srcBitwidth > dstBitwidth) {
     // Downcast: use arith.truncf with round_mode=rint
+    bool saturate = isa<Float16Type, BFloat16Type, Float32Type>(srcElemType) &&
+                    isa<Float8E4M3FNType, Float8E5M2Type>(dstElemType);
+    if (saturate) {
+      if (auto value =
+              foldNativeFp8Constant(input, cast<FloatType>(dstElemType))) {
+        rewriter.replaceOpWithNewOp<arith::ConstantOp>(op, value);
+        return success();
+      }
+    }
     auto truncOp = rewriter.create<arith::TruncFOp>(loc, resultType, input);
     truncOp->setAttr("round_mode", roundModeAttr);
+    if (saturate)
+      truncOp->setAttr("enable_saturate", rewriter.getBoolAttr(true));
     rewriter.replaceOp(op, truncOp.getResult());
   } else {
     // Upcast: use arith.extf with round_mode=rint
@@ -1208,13 +1294,13 @@ ClampFConverter::matchAndRewrite(triton::ClampFOp op, OpAdaptor adaptor,
   }
 
   if (propagateNan_para == PropagateNan::NONE) {
-    auto minOp = rewriter.create<arith::MinNumFOp>(loc, input, max_para);
-    auto maxOp = rewriter.create<arith::MaxNumFOp>(loc, min_para, minOp);
-    rewriter.replaceOp(op, ValueRange{maxOp});
+    auto maxOp = rewriter.create<arith::MaxNumFOp>(loc, input, min_para);
+    auto minOp = rewriter.create<arith::MinNumFOp>(loc, maxOp, max_para);
+    rewriter.replaceOp(op, ValueRange{minOp});
   } else if (propagateNan_para == PropagateNan::ALL) {
-    auto minOp = rewriter.create<arith::MinimumFOp>(loc, input, max_para);
-    auto maxOp = rewriter.create<arith::MaximumFOp>(loc, min_para, minOp);
-    rewriter.replaceOp(op, ValueRange{maxOp});
+    auto maxOp = rewriter.create<arith::MaximumFOp>(loc, input, min_para);
+    auto minOp = rewriter.create<arith::MinimumFOp>(loc, maxOp, max_para);
+    rewriter.replaceOp(op, ValueRange{minOp});
   } else {
     return failure();
   }
@@ -2566,11 +2652,8 @@ LogicalResult DevicePrintConverter::matchAndRewrite(
   auto moduleOp = op->getParentOfType<ModuleOp>();
   rewriter.setInsertionPoint(moduleOp.getBody(),
                              std::prev(moduleOp.getBody()->end()));
-  SmallVector<Type, 4> inputTypes;
-  for (auto arg : op.getArgs()) {
-    inputTypes.push_back(arg.getType());
-  }
-  auto libFnType = rewriter.getFunctionType(inputTypes, {});
+  ValueRange args = adaptor.getArgs();
+  auto libFnType = rewriter.getFunctionType(args.getTypes(), {});
   // See ScanConverter: the name is uniqued before the op is created so that a
   // kernel named "triton_print" cannot make SymbolTable assert.
   auto funcName =
@@ -2582,9 +2665,10 @@ LogicalResult DevicePrintConverter::matchAndRewrite(
   funcOp->setAttr(prefixAttrName, prefixAttr);
   auto hexAttr = op.getHexAttr();
   funcOp->setAttr(hexAttrName, hexAttr);
+  funcOp->setAttr("isSigned", op.getIsSignedAttr());
 
   rewriter.setInsertionPoint(op);
-  rewriter.create<func::CallOp>(op.getLoc(), funcOp, op.getArgs());
+  rewriter.create<func::CallOp>(op.getLoc(), funcOp, args);
 
   rewriter.eraseOp(op);
   return success();
@@ -2648,8 +2732,41 @@ MatmulConverter::matchAndRewrite(triton::DotOp op, OpAdaptor adaptor,
       inputPrec = InputPrecision::IEEE;
     }
   }
+  // The batching rewrite has already preserved each lane's complete dot
+  // tensor, including its masked-load padding. Pass those logical M/K/N
+  // extents explicitly: the packaged consumer cannot infer them through a
+  // buffer initialized once and populated by masked per-lane subview copies.
+  // Its failed inference otherwise leaves the placeholder M/K/N at zero.
+  // This is not a proof that memory masks are true; all masked loads/stores
+  // and the launch guard's reduction/footprint checks remain unchanged.
+  bool explicitBatchMKN = op->hasAttr("tt.cv_batch_full_mkn");
+  if (explicitBatchMKN && (dstType.getRank() != 3 || !dstType.hasStaticShape()))
+    return op.emitError(
+        "explicit CV batch dimensions require a static rank-3 dot");
   auto createOp = [&](auto &&rewriter, ValueRange operands,
                       ValueRange results) -> Operation * {
+    if (explicitBatchMKN) {
+      auto aType = cast<RankedTensorType>(operands[0].getType());
+      auto bType = cast<RankedTensorType>(operands[1].getType());
+      auto loc = op.getLoc();
+      Value m = rewriter.template create<arith::ConstantIndexOp>(
+          loc, aType.getDimSize(1));
+      Value k = rewriter.template create<arith::ConstantIndexOp>(
+          loc, aType.getDimSize(2));
+      Value n = rewriter.template create<arith::ConstantIndexOp>(
+          loc, bType.getDimSize(2));
+      Value init = rewriter.template create<arith::ConstantIntOp>(loc, 0, 1);
+      auto batch = rewriter.template create<hivm::BatchMmadL1Op>(
+          loc, TypeRange{results[0].getType()}, operands[0], operands[1], init,
+          m, k, n, results[0]);
+      // The extents describe the padded mathematical tensors, not the valid
+      // DMA subviews. Layout/transpose folding must not re-infer them from
+      // those subviews or shrink the zero-padded dot.
+      batch->setAttr("already_set_real_mkn", rewriter.getUnitAttr());
+      if (inputPrec == InputPrecision::HF32)
+        batch->setAttr("enable_HF32", rewriter.getUnitAttr());
+      return batch;
+    }
     if (dstType.getRank() == 2)
       return rewriter.template create<linalg::MatmulOp>(op.getLoc(), operands,
                                                         results);
@@ -2661,6 +2778,11 @@ MatmulConverter::matchAndRewrite(triton::DotOp op, OpAdaptor adaptor,
 
   auto replaceOp = [&](auto &&rewriter, ValueRange operands,
                        ValueRange results) -> Operation * {
+    if (explicitBatchMKN) {
+      Operation *batch = createOp(rewriter, operands, results);
+      rewriter.replaceOp(op, batch->getResults());
+      return batch;
+    }
     if (dstType.getRank() == 2)
       return rewriter.template replaceOpWithNewOp<linalg::MatmulOp>(
           op, operands, results);
@@ -2720,8 +2842,9 @@ DotScaledConverter::matchAndRewrite(triton::DotScaledOp op, OpAdaptor adaptor,
   // groups (64 elements for FP8, 64 packed bytes for FP4). K < this
   // value or K not divisible by it should fall back to the software
   // decomposed path rather than forming a native MatMulMxOp.
-  constexpr int64_t nativeMxKAlignment = 64;
-  constexpr int64_t minimumNativeFp4StorageK = nativeMxKAlignment;
+  constexpr int64_t NATIVE_MX_K_ALIGNMENT = 64;
+  constexpr int64_t NATIVE_MX_SINGLE_SCALE_BLOCK_K = 32;
+  constexpr int64_t minimumNativeFp4StorageK = NATIVE_MX_K_ALIGNMENT;
   auto hasE8M0Scale = [](Value scale) {
     return !scale || cast<RankedTensorType>(scale.getType())
                          .getElementType()
@@ -2763,10 +2886,11 @@ DotScaledConverter::matchAndRewrite(triton::DotScaledOp op, OpAdaptor adaptor,
         return op.emitError()
                << "MatMulMx: lhs K (" << lhsK << ") != rhs K (" << rhsK << ")";
       }
-      if (lhsK % nativeMxKAlignment != 0) {
-        return op.emitError()
-               << "MatMulMx: static K = " << lhsK << ", must be divisible by "
-               << nativeMxKAlignment;
+      if (lhsK != NATIVE_MX_SINGLE_SCALE_BLOCK_K &&
+          lhsK % NATIVE_MX_K_ALIGNMENT != 0) {
+        return op.emitError() << "MatMulMx: static K = " << lhsK << ", must be "
+                              << NATIVE_MX_SINGLE_SCALE_BLOCK_K
+                              << " or divisible by " << NATIVE_MX_K_ALIGNMENT;
       }
     }
     if (!rhsScale) {

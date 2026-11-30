@@ -598,8 +598,10 @@ leaves the pipeline.
 
 `TRITON_ASCEND_REORDER_SEED` selects an ordering by hand, for reproducing one
 candidate without running a search; `0` means the untouched pipeline, which is
-the same thing the search calls seed 0. `TRITON_ASCEND_REORDER_POLICY=fifo`
-switches which of the ready blocks is emitted first (last-ready by default).
+the same thing the search calls seed 0. `TRITON_ASCEND_REORDER_POLICY=lifo`
+switches which of the ready blocks is emitted first (first-ready by default,
+which is upstream's rule; `lifo` is what the pass did before upstream replaced
+it, and a seed only reproduces under the policy it was collected with).
 Both rules are legal topological orders and only the result differs, so a
 non-default choice announces itself: a run that silently ignored the variable
 would be indistinguishable from one that honoured it.
@@ -751,7 +753,7 @@ is the intended replacement.
 | `TRITON_ASCEND_CV_UB_SLACK_BYTES` | extra Unified Buffer a candidate may hold over the baseline; unset derives it from what the baseline leaves unused |
 | `TRITON_ASCEND_CV_STAGE_SLACK` | extra software-pipeline buffer factor a candidate may carry over the baseline; defaults to 0 |
 | `TRITON_ASCEND_REORDER_SEED` | compile one ordering by hand, for reproducing a candidate; 0 is the untouched pipeline |
-| `TRITON_ASCEND_REORDER_POLICY` | `lifo` (default) or `fifo`: which of the ready blocks `ReorderOpsByBlockId` emits first |
+| `TRITON_ASCEND_REORDER_POLICY` | `fifo` (default, and upstream's rule) or `lifo`: which of the ready blocks `ReorderOpsByBlockId` emits first |
 | `TRITON_ASCEND_REORDER_VERBOSE` | verbosity of that pass's own report; 0 is silent |
 
 ### Seed table

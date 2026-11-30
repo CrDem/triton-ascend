@@ -67,12 +67,15 @@ from triton.language.core import (
     uint64,
 )
 
+# Shared kernel control flow and compile-time values.
+from triton.language.core import constexpr, program_id, range, static_assert, static_range
+
+from ._decorator import experimental
 from .core import AddressSpace, buffer, buffer_type, vector, vector_type
-from .scope import scope
+from .scope import pipeline, scope
 from .alloc import alloc
 from .fill import fill
 from .dma import (
-    PadMode,
     L2CachePolicy,
     AtomicKind,
     UnitFlagMode,
@@ -82,9 +85,8 @@ from .dma import (
     FixpipePreQuantMode,
     FixpipePreReluMode,
     LoadGM2UBParams,
+    LoadGM2L1Mode,
     LoadGM2L1Params,
-    CopyUB2L1Params,
-    CopyL12UBParams,
     CopyL12BTParams,
     CopyL12FBParams,
     CopyL1ToL0Params,
@@ -108,7 +110,7 @@ from .dma import (
 )
 
 from .view import view, subview, reshape
-from .scalar import select, abs, maximum, minimum, cast, max_value, cdiv, infinity, clamp
+from .scalar import load_scalar, store_scalar, select, abs, maximum, minimum, cast, max_value, cdiv, infinity, clamp
 from .aux_ops import annotate_multi_buffer, assume
 
 from . import math
@@ -119,9 +121,6 @@ from .debug import device_assert, device_print
 # (ave.hir.vextf) does not shadow unrelated top-level names.
 from . import simd
 
-# Scalar / SIMD-register selection (eager, unlike TileLang T.if_then_else).
-from .selection import where
-
 # Cube-core ops (``mmad``/``mmad_mx``).
 from . import cube
 from .cube import MxFormat
@@ -130,13 +129,20 @@ from .cube import MxFormat
 from . import sync
 from .sync import sub_block_id
 
+from .jit import TLAJITFunction as _TLAJITFunction
+
 
 def jit(fn=None, **kwargs):
-    """``@tla.jit``: like ``triton.jit``, but lowered via the TLA frontend."""
-    from .jit import TLAJITFunction
+    """JIT-compile a kernel with the TLA frontend.
+
+    At launch, pass ``npuir_extra_options=["--mlir-print-ir-after-all"]``
+    to append raw argv entries to ``bishengir-compile``. Each list or tuple
+    element is one argument. The compiler interprets the flags and values.
+    Nonempty argument sequences specialize the compiled kernel.
+    """
 
     def decorator(f):
-        return TLAJITFunction(f, **kwargs)
+        return _TLAJITFunction(f, **kwargs)
 
     return decorator(fn) if fn is not None else decorator
 
@@ -155,8 +161,12 @@ __all__ = [
     "uint16",
     "uint32",
     "uint64",
+    "constexpr",
+    "program_id",
+    "range",
+    "static_assert",
+    "static_range",
     "AddressSpace",
-    "PadMode",
     "L2CachePolicy",
     "AtomicKind",
     "UnitFlagMode",
@@ -166,9 +176,8 @@ __all__ = [
     "FixpipePreQuantMode",
     "FixpipePreReluMode",
     "LoadGM2UBParams",
+    "LoadGM2L1Mode",
     "LoadGM2L1Params",
-    "CopyUB2L1Params",
-    "CopyL12UBParams",
     "CopyL12BTParams",
     "CopyL12FBParams",
     "CopyL1ToL0Params",
@@ -202,6 +211,8 @@ __all__ = [
     "reshape",
 
     # scalar expressions
+    "load_scalar",
+    "store_scalar",
     "select",
     "abs",
     "maximum",
@@ -214,6 +225,7 @@ __all__ = [
 
     # core-mode scopes (scope.simd / scope.cube)
     "scope",
+    "pipeline",
 
     # math helpers / diagnostics
     "math",
@@ -230,9 +242,6 @@ __all__ = [
     # simd ops
     "simd",
 
-    # scalar / SIMD selection
-    "where",
-
     # cube ops
     "cube",
     "MxFormat",
@@ -241,6 +250,7 @@ __all__ = [
     "sync",
     "sub_block_id",
 
-    # kernel decorator
+    # decorators
     "jit",
+    "experimental",
 ]

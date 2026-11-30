@@ -205,16 +205,21 @@ namespace {
 // is made switchable: two variants of the IR differing only in it can be
 // compiled and compared without touching anything else.
 //
-// Lifo is what the pass has always done (`pop_back_val()` on a vector is the
-// cheapest way to take an element, which is most likely why it was chosen
-// rather than for a reason). It follows a producer into its consumer, so a
-// chain stays together, but among blocks that became ready at the same moment
-// it takes the one that appeared *last* in the IR.
+// Fifo is the default, and it is upstream's. Fifo takes the block that became
+// ready first, which for blocks that start out ready means the earliest in
+// the IR, and it is what the pending-set re-sort further down is written for:
+// that sort moves the cheap vector blocks to the front of the pending range,
+// which only front-loads them if the front is what gets taken next.
 //
-// Fifo takes the one that became ready first, which for blocks that start out
-// ready means the earliest in the IR. On a graph where a compute block and a
-// staging block become ready together, the two rules put them on opposite
-// sides of everything that follows.
+// Lifo is what this pass did before, up to and including the upstream revision
+// this branch forked from, where the walk was a plain `pop_back_val()`. That
+// being the cheapest way to take an element from a vector is most likely why,
+// rather than any reason -- and upstream has since replaced it, deliberately,
+// in the tcb-reuse protection work. It stays reachable because a seed is only
+// reproducible under the policy it was collected with.
+//
+// On a graph where a compute block and a staging block become ready together,
+// the two rules put them on opposite sides of everything that follows.
 //
 // Driven by an environment variable rather than a pass option: this pass is
 // created inside PlanComputeBlock's own nested pipeline, so an option would
@@ -237,21 +242,22 @@ ReadyPolicy getReadyPolicy() {
   static const ReadyPolicy policy = [] {
     const char *env = std::getenv(kReorderPolicyEnvVar.data());
     if (!env) {
-      return ReadyPolicy::Lifo;
-    }
-    const std::string value = llvm::StringRef(env).lower();
-    if (value == "fifo") {
-      llvm::errs() << "[reorder-blocks] " << kReorderPolicyEnvVar
-                   << "=fifo: emitting the block that became ready first"
-                      " instead of last\n";
       return ReadyPolicy::Fifo;
     }
-    if (value != "lifo") {
+    const std::string value = llvm::StringRef(env).lower();
+    if (value == "lifo") {
+      llvm::errs() << "[reorder-blocks] " << kReorderPolicyEnvVar
+                   << "=lifo: emitting the block that became ready last"
+                      " instead of first; this is the pre-upstream rule, and"
+                      " the pending-set re-sort is not written for it\n";
+      return ReadyPolicy::Lifo;
+    }
+    if (value != "fifo") {
       llvm::errs() << "[reorder-blocks] unknown " << kReorderPolicyEnvVar
                    << "='" << value << "', expected lifo or fifo;"
-                      " using lifo\n";
+                      " using fifo\n";
     }
-    return ReadyPolicy::Lifo;
+    return ReadyPolicy::Fifo;
   }();
   return policy;
 }
@@ -404,7 +410,7 @@ GroupAdjacencyGraph::computeTopologicalOrder() {
       startingVectorBlocks.push_back(i);
     }
   }
-  constexpr size_t kPriviledgedMaxComputeOpCnt = 1;
+  constexpr size_t PRIVILEGED_MAX_COMPUTE_OP_CNT = 1;
   std::stable_partition(startingVectorBlocks.begin(),
                         startingVectorBlocks.end(), [this](unsigned idx) {
                           const auto blockId = groupIds[idx];
@@ -413,30 +419,73 @@ GroupAdjacencyGraph::computeTopologicalOrder() {
                           for (auto op : ops) {
                             if (isTensorComputeOp(op)) {
                               computeOpCnt++;
-                              LOG_DEBUG("Tensor compute op: " << *op);
                             } else {
-                              LOG_DEBUG("Not tensor compute op: " << *op);
                             }
                           }
                           LOG_DEBUG("Summary: group id "
-                                    << blockId
-                                    << " compute ops: " << computeOpCnt);
-                          return computeOpCnt > kPriviledgedMaxComputeOpCnt;
+                                    << blockId << " compute ops: "
+                                    << computeOpCnt << "\n");
+                          return computeOpCnt <= PRIVILEGED_MAX_COMPUTE_OP_CNT;
                         });
   ready.append(startingVectorBlocks);
 
   const ReadyPolicy policy = getReadyPolicy();
+  // Set once a CUBE_ONLY group has been emitted. Until then the pending set is
+  // re-sorted below to favour the cheap vector groups; after the cube has
+  // started there is nothing left to front-load for, so the sort stops.
+  bool hasCubeRun = false;
   while (!ready.empty()) {
     auto cur = takeReady(ready, policy);
 
-    result.push_back(groupIds[cur]);
+    if (!bm.getOpsRefByBlockId(groupIds[cur]).empty() &&
+        getCoreTypeOfSimpleOpOrCf(
+            bm.getOpsRefByBlockId(groupIds[cur]).front()) ==
+            CVPipeline::CUBE_ONLY) {
+      hasCubeRun = true;
+    }
 
+    result.push_back(groupIds[cur]);
+    SmallVector<unsigned> nextReady;
     for (unsigned succIdx : succs[cur]) {
       if (--inDeg[succIdx] == 0) {
-        ready.push_back(succIdx);
+        nextReady.push_back(succIdx);
       }
     }
+    std::stable_partition(nextReady.begin(), nextReady.end(),
+                          [this](unsigned idx) {
+                            const auto blockId = groupIds[idx];
+                            const auto ops = bm.getOpsRefByBlockId(blockId);
+                            return ops.empty();
+                          });
+    ready.append(nextReady.begin(), nextReady.end());
+
+    if (!hasCubeRun) {
+      // takeReady removes what it takes, so everything left in `ready` is
+      // still pending and the whole range is what gets re-sorted. The
+      // index-based walk this replaced had to skip a consumed prefix instead.
+      std::stable_partition(
+          ready.begin(), ready.end(), [this](unsigned idx) {
+            const auto blockId = groupIds[idx];
+            const auto ops = bm.getOpsRefByBlockId(blockId);
+            if (!ops.empty() && getCoreTypeOfSimpleOpOrCf(ops.front()) ==
+                                    CVPipeline::CUBE_ONLY) {
+              return false;
+            }
+            auto computeOpCnt = 0;
+            for (auto op : ops) {
+              if (isTensorComputeOp(op)) {
+                computeOpCnt++;
+              } else {
+              }
+            }
+            LOG_DEBUG("Summary new: group id "
+                      << blockId << " compute ops: " << computeOpCnt << "\n");
+            return computeOpCnt <= PRIVILEGED_MAX_COMPUTE_OP_CNT;
+          });
+    }
   }
+
+  ready.clear();
 
   LLVM_DEBUG({
     LOG_DEBUG("Group order: ");
@@ -1300,18 +1349,6 @@ void ReorderOpsByBlockIdPass::runOnOperation() {
 
   if (CVPipeline::hasFallbackAttr(moduleOp)) {
     return;
-  }
-
-  // MergeComputeBlockPass sets kMergeComputeBlockApplied to record whether it
-  // actually merged blocks. Skip reorder only when it ran but merged nothing;
-  // consume the marker either way so it does not leak into the output IR.
-  if (auto applied = moduleOp->getAttrOfType<BoolAttr>(
-          CVPipeline::kMergeComputeBlockApplied)) {
-    moduleOp->removeAttr(CVPipeline::kMergeComputeBlockApplied);
-    if (!applied.getValue()) {
-      LOG_DEBUG("Skip reorder: MergeComputeBlock ran but merged nothing");
-      return;
-    }
   }
 
   LOG_DEBUG("Input mlir:\n" << moduleOp << "\n");

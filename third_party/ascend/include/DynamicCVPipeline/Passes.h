@@ -27,6 +27,7 @@
 #include "ascend/include/DynamicCVPipeline/EstimateCVPipelineCost.h"
 #include "ascend/include/DynamicCVPipeline/NormalizeOuterLoop.h"
 #include "ascend/include/DynamicCVPipeline/PreCheckAvailable.h"
+#include "ascend/include/DynamicCVPipeline/ProtectTcbReuse.h"
 #include "ascend/include/DynamicCVPipeline/RemoveAttributes.h"
 #include "ascend/include/DynamicCVPipeline/SplitDataflow/AddBlockIdForControlOps.h"
 #include "ascend/include/DynamicCVPipeline/SplitDataflow/DataDependencyAnalysis.h"

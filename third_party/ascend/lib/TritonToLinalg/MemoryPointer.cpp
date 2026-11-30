@@ -33,6 +33,7 @@
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/Support/MathExtras.h"
 #include <algorithm>
 #include <iterator>
 #include <limits>
@@ -257,7 +258,28 @@ materializeMemoryPointer(const ptr::PtrInfo &info, Value base,
     if (ShapedType::isDynamic(size))
       return failure();
     sizes.push_back(rewriter.getIndexAttr(size));
-    strides.push_back(size == 1 ? rewriter.getIndexAttr(1) : stride);
+    if (size == 1) {
+      // DMA uses the physical pitch to select a transfer for block views,
+      // even when the tile touches only one position along this axis.
+      OpFoldResult one = rewriter.getIndexAttr(1);
+      strides.push_back(info.block ? maxOpFoldResult(stride, one, loc, rewriter)
+                                   : one);
+    } else {
+      strides.push_back(stride);
+    }
+  }
+  // A tensor of pointers has no descriptor pitch. Give unit axes the
+  // natural stride of their contiguous suffix so DMA can flatten the view.
+  if (!info.block) {
+    int64_t pitch = 1;
+    for (auto [size, stride] : llvm::zip_equal(
+             llvm::reverse(info.offsets.getShape()), llvm::reverse(strides))) {
+      if (size == 1)
+        stride = rewriter.getIndexAttr(pitch);
+      else if (size == 0 || !isConstantIntValue(stride, pitch) ||
+               llvm::MulOverflow(pitch, size, pitch))
+        break;
+    }
   }
   if (sizes.empty()) {
     sizes.push_back(rewriter.getIndexAttr(1));
