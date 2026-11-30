@@ -522,6 +522,7 @@ Declared in
 | `ascend.cv_pipeline_cost_roofline` | i64 | same module with unconditional Cube/Vector overlap; the gap is what barriers cost |
 | `ascend.cv_pipeline_cost_hardware` | str | profile name; estimates are only comparable within one profile |
 | `ascend.cv_pipeline_cost_ub_bytes` | i64 | Unified Buffer allocated, summed over allocations |
+| `ascend.cv_pipeline_cost_ub_in_flight` | i64 | the same inventory multiplied by the copies each buffer needs in flight |
 | `ascend.cv_pipeline_cost_ub_peak` | i64 | the most Unified Buffer live at one point of the schedule, on the busier core |
 | `ascend.cv_pipeline_cost_ub_peak_cube` / `..._ub_peak_vector` | i64 | the same peak per core; these are what the guard compares, and the one above is their maximum |
 | `ascend.cv_pipeline_cost_ub_copies` | i64 | most copies of any one buffer the pipeline needs at once |
@@ -682,7 +683,8 @@ predict that refusal:
 
 | Guard | Rejects a candidate that | Slack variable |
 |---|---|---|
-| Unified Buffer | needs more UB on either core than the limit below allows | `TRITON_ASCEND_CV_UB_SLACK_BYTES`, default 0 |
+| Unified Buffer peak | needs more UB live on either core than the limit below allows | `TRITON_ASCEND_CV_UB_SLACK_BYTES`, default 0 |
+| Unified Buffer inventory | holds more bytes in total than the baseline, in the third regime only | `TRITON_ASCEND_CV_UB_TRUST_PCT`, default 20 |
 | Pipeline depth | needs a larger `requiredBuffers` factor than the baseline | `TRITON_ASCEND_CV_STAGE_SLACK`, default 0 |
 
 The UB overrun is diagnosed by the binary compiler, in another process, after
@@ -818,6 +820,7 @@ is the intended replacement.
 | `TRITON_ASCEND_CV_VARIANT_THREADS` | how many candidates to score at once; a ceiling, capped at the candidate count |
 | `TRITON_ASCEND_CV_UB_SLACK_BYTES` | how far past the per-core capacity a candidate's Unified Buffer peak is still accepted; defaults to 0, i.e. the device's own limit |
 | `TRITON_ASCEND_CV_UB_MAX_COPIES` | cap on the copies one buffer is charged for, mirroring the binary compiler's `max-pipeline-multibuffer`; 0 or unset is no cap |
+| `TRITON_ASCEND_CV_UB_TRUST_PCT` | how far over the capacity the peak estimate is still taken at face value, in percent; above it the search also refuses to grow the inventory. Default 20; raise it to stop the inventory rule applying |
 | `TRITON_ASCEND_CV_STAGE_SLACK` | extra software-pipeline buffer factor a candidate may carry over the baseline; defaults to 0 |
 | `TRITON_ASCEND_REORDER_SEED` | compile one ordering by hand, for reproducing a candidate; 0 is the untouched pipeline |
 | `TRITON_ASCEND_REORDER_POLICY` | `lifo` (default) or `fifo`: which of the ready blocks `ReorderOpsByBlockId` emits first |
@@ -867,11 +870,12 @@ TRITON_ALWAYS_COMPILE=1 TRITON_ASCEND_CV_SEED_TABLE=seeds.jsonl pytest kernels/
 | Metadata key | Meaning |
 |---|---|
 | `cv_kernel_name` | the kernel, as the table keys it together with `hash` |
-| `cv_seed` | the ordering compiled; `0` is the untouched pipeline, `-1` none chosen |
+| `cv_seed` | the ordering compiled; `0` is the untouched pipeline, which is also what a compilation nobody asked for an ordering in reports. `-1` means nothing was compiled, or a search found nothing usable -- read it with `cv_search_status_name` |
 | `cv_search_status` / `cv_search_status_name` | `no_search`, `seed_found`, `baseline_best`, `none_usable`, `from_table`, `wrong_chip`, `ignored`, `fallback` |
 | `cv_variants_usable` / `cv_variants_total` | how many orderings were scored and how many could be |
 | `cv_cost` | the estimate for the ordering that was compiled |
 | `cv_cost_resource` / `cv_cost_recurrence` / `cv_second_bound` | the two bounds, and the one that decides ties |
+| `cv_ub_held` / `cv_ub_in_flight` | Unified Buffer the allocations hold between them, and the same multiplied by the copies in flight |
 | `cv_ub_peak` / `cv_ub_capacity` | Unified Buffer needed on the busier core, against what one core has |
 | `cv_ub_peak_cube` / `cv_ub_peak_vector` | the same peak per core; the guard compares each separately |
 | `cv_ub_copies` | most copies of one buffer the pipeline needs at once |

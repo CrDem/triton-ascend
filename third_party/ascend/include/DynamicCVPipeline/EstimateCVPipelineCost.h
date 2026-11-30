@@ -96,6 +96,19 @@ inline constexpr llvm::StringLiteral kCVPipelineCostRecurrence =
 inline constexpr llvm::StringLiteral kCVPipelineCostUBBytes =
     "ascend.cv_pipeline_cost_ub_bytes";
 
+/// The same inventory multiplied out: every copy of every buffer the pipeline
+/// needs in flight at once, summed (i64).
+///
+/// Read beside the plain inventory above, not instead of it. The inventory is
+/// exact -- it counts allocations that exist in the IR, at sizes the IR states
+/// -- while this one rests on a prediction of how many pipeline stages each
+/// buffer is held across, which is decided by a pass that runs long after this
+/// one. When a candidate and the baseline differ, the inventory says how much
+/// more the allocator has to place and this says how much of that the software
+/// pipeline would have to hold at once.
+inline constexpr llvm::StringLiteral kCVPipelineCostUBInFlight =
+    "ascend.cv_pipeline_cost_ub_in_flight";
+
 /// The most Unified Buffer live at any one point of the block schedule (i64),
 /// as opposed to the sum above.
 ///

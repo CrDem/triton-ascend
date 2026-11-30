@@ -103,6 +103,8 @@ _COST_ATTRS = {
     "cv_cost": "ascend.cv_pipeline_estimated_cycles",
     "cv_cost_resource": "ascend.cv_pipeline_cost_resource",
     "cv_cost_recurrence": "ascend.cv_pipeline_cost_recurrence",
+    "cv_ub_held": "ascend.cv_pipeline_cost_ub_bytes",
+    "cv_ub_in_flight": "ascend.cv_pipeline_cost_ub_in_flight",
     "cv_ub_peak": "ascend.cv_pipeline_cost_ub_peak",
     "cv_ub_peak_cube": "ascend.cv_pipeline_cost_ub_peak_cube",
     "cv_ub_peak_vector": "ascend.cv_pipeline_cost_ub_peak_vector",
@@ -369,11 +371,25 @@ def record_decision(mod, metadata, kernel_name, requested_seed):
     if _should_log(requested_seed):
         # The one line that answers "which kernel, which ordering, and on whose
         # say-so", next to the cost model's own report in the same stream.
-        parts = [
-            f"seed {metadata['cv_seed']}",
-            metadata["cv_search_status_name"],
-            f"source {_source_name(status)}",
-        ]
+        #
+        # The no-search case is spelled out rather than left to the reader:
+        # "seed 0, no_search, source none" is three terms that each describe
+        # the absence of a decision, and together they look like a decision
+        # went missing. What happened is that nobody asked for an ordering, so
+        # the pipeline compiled its own grouping -- and that grouping is seed
+        # 0, which is worth saying because every other line in a search run
+        # compares against it by that name.
+        if status == SEARCH_NOT_REQUESTED:
+            parts = [
+                f"no ordering requested, compiled the baseline"
+                f" (seed {metadata['cv_seed']}, the pipeline's own grouping)",
+            ]
+        else:
+            parts = [
+                f"seed {metadata['cv_seed']}",
+                metadata["cv_search_status_name"],
+                f"source {_source_name(status)}",
+            ]
         if total:
             parts.append(f"{usable or 0}/{total} ordering(s) usable")
         cost = metadata["cv_cost"]

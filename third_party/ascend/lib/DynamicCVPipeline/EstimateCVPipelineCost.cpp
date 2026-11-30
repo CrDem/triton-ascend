@@ -2726,6 +2726,11 @@ struct UBAllocation {
   std::string type;
   int64_t firstBlock = -1;
   int64_t lastBlock = -1;
+  /// Where those blocks sit in the schedule. Printed alongside the ids because
+  /// the ids carry no order: a span from block 63 to block 34 runs forward in
+  /// the schedule and reads backwards without them.
+  int64_t firstPos = -1;
+  int64_t lastPos = -1;
   bool onCube = false;   ///< a Cube block touches it
   bool onVector = false; ///< a Vector block touches it
   /// Compute blocks that touch the buffer, in no particular order: only the
@@ -2737,6 +2742,15 @@ struct UBAllocation {
 };
 
 struct UBFootprint {
+  /// What the IR actually holds: one aligned copy per allocation, summed.
+  ///
+  /// The exact half of the footprint. Sizes are stated by the IR and the count
+  /// is a count, so nothing here is predicted -- which is what makes it worth
+  /// comparing between two candidates even when the modelled figures agree.
+  /// It is the quantity that separated an ordering that builds from one that
+  /// overruns on flash attention, where the peak below was byte-identical for
+  /// both.
+  int64_t inventoryBytes = 0;
   int64_t bytes = 0;     ///< every copy of every buffer, summed
   int64_t peakBytes = 0; ///< the busier core's peak: the figure to guard on
   int64_t peakCube = 0;
@@ -2903,6 +2917,7 @@ void computeUBPeak(UBFootprint &footprint, const CostBreakdown &breakdown,
       entry.copies = 1;
       entry.onCube = true;
       entry.onVector = true;
+      footprint.inventoryBytes += entry.alignedBytes;
       footprint.bytes += entry.occupancy();
     }
     footprint.peakBytes = footprint.bytes;
@@ -2961,12 +2976,15 @@ void computeUBPeak(UBFootprint &footprint, const CostBreakdown &breakdown,
 
     entry.firstBlock = order[lo];
     entry.lastBlock = order[hi];
+    entry.firstPos = static_cast<int64_t>(lo);
+    entry.lastPos = static_cast<int64_t>(hi);
     entry.stagesSpanned = countPipelineStages(breakdown, order, lo, hi);
     entry.copies = entry.stagesSpanned;
     if (copyCap > 0 && entry.copies > copyCap) {
       entry.copies = copyCap;
     }
     footprint.maxCopies = std::max(footprint.maxCopies, entry.copies);
+    footprint.inventoryBytes += entry.alignedBytes;
     footprint.bytes += entry.occupancy();
 
     if (entry.onCube) {
@@ -3510,7 +3528,8 @@ void printEstimate(llvm::raw_ostream &os, const ModuleEstimate &estimate,
   if (estimate.ub.allocations > 0) {
     const MemorySpace *ub = config.getMemorySpace("ub");
     os << "[" << DEBUG_TYPE << "]     unified buffer: "
-       << estimate.ub.allocations << " allocation(s), peak "
+       << estimate.ub.allocations << " allocation(s) holding "
+       << estimate.ub.inventoryBytes << " byte(s) between them, peak "
        << estimate.ub.peakCube << " byte(s) on Cube and "
        << estimate.ub.peakVector << " on Vector, " << estimate.ub.bytes
        << " summed over every copy, deepest multi-buffering x"
@@ -3518,8 +3537,12 @@ void printEstimate(llvm::raw_ostream &os, const ModuleEstimate &estimate,
     if (ub && ub->sizeBytes > 0) {
       os << ", against a per-core capacity of " << ub->sizeBytes;
     }
-    os << ". The two peaks are the figures to read, and each is checked"
-          " against the capacity on its own: the binary compiler splits the"
+    os << ". Two figures matter and they fail differently. The inventory --"
+          " allocations and the bytes they hold -- is exact, so two candidates"
+          " that disagree on it really do give the allocator different work;"
+          " on flash attention it is the only one of these numbers that told"
+          " an ordering that builds from one that overruns. The peaks are"
+          " modelled, and each is checked against the capacity on its own: the binary compiler splits the"
           " module into one function per core and gives each its own budget."
           " Every copy a buffer needs is charged, " << kUBAllocGranuleBytes
        << "-byte aligned, because that is what the device allocates -- the"
@@ -3558,7 +3581,11 @@ void printEstimate(llvm::raw_ostream &os, const ModuleEstimate &estimate,
         os << ", Vector";
       }
       if (entry.firstBlock >= 0) {
-        os << ", blocks " << entry.firstBlock << ".." << entry.lastBlock;
+        os << ", live over " << (entry.lastPos - entry.firstPos + 1) << " of "
+           << estimate.order.size() << " scheduled block(s), from block "
+           << entry.firstBlock << " (position " << entry.firstPos
+           << ") to block " << entry.lastBlock << " (position " << entry.lastPos
+           << ")";
       }
       os << "\n";
     }
@@ -3992,6 +4019,8 @@ void estimateModuleCost(ModuleOp module, llvm::StringRef hardwareConfigPath) {
   module->setAttr(kCVPipelineCostRecurrence,
                   builder.getI64IntegerAttr(estimate.recurrenceBound));
   module->setAttr(kCVPipelineCostUBBytes,
+                  builder.getI64IntegerAttr(estimate.ub.inventoryBytes));
+  module->setAttr(kCVPipelineCostUBInFlight,
                   builder.getI64IntegerAttr(estimate.ub.bytes));
   module->setAttr(kCVPipelineCostUBPeak,
                   builder.getI64IntegerAttr(estimate.ub.peakBytes));

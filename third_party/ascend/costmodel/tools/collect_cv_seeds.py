@@ -83,6 +83,7 @@ _FROM_METADATA = {
     "status": "cv_search_status_name",
     "cost": "cv_cost",
     "second_bound": "cv_second_bound",
+    "ub_held": "cv_ub_held",
     "ub_peak": "cv_ub_peak",
     "ub_cube": "cv_ub_peak_cube",
     "ub_vector": "cv_ub_peak_vector",
