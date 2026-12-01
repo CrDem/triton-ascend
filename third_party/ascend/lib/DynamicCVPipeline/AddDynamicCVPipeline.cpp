@@ -217,6 +217,38 @@ std::optional<int64_t> getUBSlackBytes() {
   return slack;
 }
 
+/// How far above the capacity the peak estimate is still taken at face value,
+/// as a percentage of the capacity.
+///
+/// Below this the estimate is treated as describing the device: a candidate is
+/// rejected on its peak alone, and the inventory only breaks ties. Above it the
+/// peak is known to be wrong -- the baseline builds, so an estimate that puts
+/// the baseline several times over the device is describing something else --
+/// and the search additionally refuses to grow the inventory, which is the one
+/// figure that is exact.
+///
+/// Twenty percent is a guess, and the variable exists because it is a guess. It
+/// is also the dial to reach for when the search stops finding anything: raise
+/// it and the inventory rule stops applying.
+constexpr const char *kUBTrustPctEnvVar = "TRITON_ASCEND_CV_UB_TRUST_PCT";
+
+int64_t getUBTrustPercent() {
+  static const int64_t pct = [] {
+    const char *env = std::getenv(kUBTrustPctEnvVar);
+    if (!env) {
+      return int64_t{20};
+    }
+    int64_t value = 0;
+    if (llvm::StringRef(env).getAsInteger(10, value) || value < 0) {
+      llvm::errs() << "[" << DEBUG_TYPE << "] " << kUBTrustPctEnvVar << "='"
+                   << env << "' is not a percentage; using 20\n";
+      return int64_t{20};
+    }
+    return value;
+  }();
+  return pct;
+}
+
 /// How many orderings to try. One or fewer means the ordinary single
 /// compilation, which is what every build that does not ask for a search gets.
 int getVariantCount() {
@@ -298,6 +330,20 @@ struct VariantScore {
   int64_t cost = 0;
   int64_t second = 0;
   int64_t ubBytes = 0;
+  /// The peak taken for one core at a time. These are what the guard reads:
+  /// the binary compiler checks each core's function against its own Unified
+  /// Buffer budget, so a candidate that fits on average and overruns on one
+  /// core overruns.
+  int64_t ubCube = 0;
+  int64_t ubVector = 0;
+  /// Most copies of any one buffer the pipeline needs at once. Diagnostic, but
+  /// the one worth reading when two candidates differ: it is what reordering
+  /// moves, and the footprint is proportional to it.
+  int64_t ubCopies = 1;
+  /// One aligned copy of every allocation, summed: what the IR actually holds.
+  /// Exact, unlike the peaks, which is why it is the figure the last regime
+  /// guards on and the one that breaks a tie between equal estimates.
+  int64_t ubInventory = 0;
   int64_t ubCapacity = 0;
   int64_t depth = 0;
   int64_t stages = 0;
@@ -420,6 +466,22 @@ VariantScore runVariantTrial(MLIRContext *context, ModuleOp moduleBackup,
       if (auto ubAttr = attempt->getAttrOfType<IntegerAttr>(
               mlir::triton::kCVPipelineCostUBPeak)) {
         score.ubBytes = ubAttr.getInt();
+      }
+      if (auto cubeAttr = attempt->getAttrOfType<IntegerAttr>(
+              mlir::triton::kCVPipelineCostUBPeakCube)) {
+        score.ubCube = cubeAttr.getInt();
+      }
+      if (auto vectorAttr = attempt->getAttrOfType<IntegerAttr>(
+              mlir::triton::kCVPipelineCostUBPeakVector)) {
+        score.ubVector = vectorAttr.getInt();
+      }
+      if (auto copiesAttr = attempt->getAttrOfType<IntegerAttr>(
+              mlir::triton::kCVPipelineCostUBCopies)) {
+        score.ubCopies = copiesAttr.getInt();
+      }
+      if (auto inventoryAttr = attempt->getAttrOfType<IntegerAttr>(
+              mlir::triton::kCVPipelineCostUBBytes)) {
+        score.ubInventory = inventoryAttr.getInt();
       }
       if (auto stageAttr = attempt->getAttrOfType<IntegerAttr>(
               mlir::triton::kCVPipelineCostPipelineStages)) {
@@ -673,6 +735,15 @@ void AddDynamicCVPipelinePass::runOnOperation() {
     // The bound the total did not come from, for the winner. Used only to
     // separate candidates whose totals tie.
     int64_t bestSecond = 0;
+    // Third key, after the total and the bound that separates equal totals.
+    // Two candidates the model cannot tell apart are not equally safe: the one
+    // holding fewer bytes gives the allocator less to place, and on flash
+    // attention that was the whole difference between the ordering that builds
+    // and the one that overruns -- both tied on the total, and the winner won
+    // on a bound the report itself called not the constraint. Ordering by this
+    // rejects nothing: it only chooses among candidates already equal on
+    // everything the estimate claims to measure.
+    int64_t bestInventory = 0;
     int64_t worstCost = 0;
     int64_t usable = 0;
     // How often the second bound was what decided. A search that never used it
@@ -680,6 +751,10 @@ void AddDynamicCVPipelinePass::runOnOperation() {
     // a wall the total cannot see past, which is worth knowing before trusting
     // the winner.
     int64_t tieBreaks = 0;
+    // Counted apart from the above: a tie the second bound settled and a tie
+    // the held bytes settled say different things about the model, and adding
+    // them together would hide which of the two is doing the work.
+    int64_t inventoryBreaks = 0;
     // How many different scores the candidates got. One means every ordering
     // that ranked looked identical to the estimate, which says where to look
     // next -- but not, on its own, where: either the generator is producing
@@ -714,24 +789,69 @@ void AddDynamicCVPipelinePass::runOnOperation() {
     // instead of sending the search back to the start.
     // Ordered by the first two, so the trailing fields are carried along rather
     // than compared: seed is unique and stages is a diagnostic.
-    SmallVector<std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t>> ranked;
-    // Set by seed 0, the untouched pipeline. Everything after it is judged
-    // against these.
-    std::optional<int64_t> baselineUBPeak;
+    SmallVector<
+        std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>>
+        ranked;
+    // Set by seed 0, the untouched pipeline. Candidates are judged against it.
     std::optional<int64_t> baselineDepth;
-    // Derived from the baseline when TRITON_ASCEND_CV_UB_SLACK_BYTES says
-    // nothing: the room to spend is what the baseline leaves unused.
-    int64_t ubAllowance = 0;
+    // What a candidate's Unified Buffer figures may not exceed.
+    //
+    // Two figures, because they fail in opposite directions. The per-core peak
+    // is modelled: live ranges are widened to whole blocks, views are followed,
+    // buffers later passes fold away are counted, and copies in flight are
+    // predicted from a staging decision taken long after this pass. The
+    // inventory -- one aligned copy of every allocation -- is exact.
+    //
+    // So how much the peak is worth depends on how far it has already strayed,
+    // and the guard has three regimes:
+    //
+    //   1. the baseline fits the device. The estimate is then describing
+    //      something recognisable, and the rule is the device's own limit: a
+    //      candidate may spend everything the baseline left unused and no
+    //      more. The inventory only breaks ties.
+    //   2. the baseline is over the capacity, but by less than
+    //      TRITON_ASCEND_CV_UB_TRUST_PCT. Close enough to read as "this kernel
+    //      fills the buffer", so the rule is the baseline's own peak: no
+    //      candidate may hold more live than the untouched pipeline does.
+    //   3. the baseline is far over. The baseline builds, so the peak is not
+    //      describing this device at all and a limit derived from it means
+    //      little in either direction. Here the exact figure earns its keep:
+    //      on top of the peak rule, a candidate may not hold more
+    //      allocations' worth of bytes than the baseline. That is the test
+    //      that separates an ordering which builds from one that overruns on
+    //      flash attention, where both peaks were byte-identical.
+    //
+    // The third regime is the strict one and it is deliberately the narrow
+    // one: it applies only where the peak has already been shown to be
+    // unusable. Raising TRITON_ASCEND_CV_UB_TRUST_PCT turns it off, which is
+    // the thing to do when the search stops finding anything -- a candidate
+    // that fails to build costs one compilation, and the report lists the
+    // runners-up to try instead.
+    //
+    // TRITON_ASCEND_CV_UB_SLACK_BYTES moves whichever limits are in force.
+    int64_t ubLimit = 0;
+    int64_t ubInventoryLimit = 0; // zero: the inventory is not guarded
+    int ubRegime = 0;             // zero: no capacity, so neither is
     if (scores[0].accepted) {
-      baselineUBPeak = scores[0].ubBytes;
       baselineDepth = scores[0].depth;
-      // What the baseline leaves unused, unless the caller named a figure.
-      // A baseline that already fills the buffer yields zero and admits only
-      // candidates that hold no more than it does -- the right answer, and
-      // the one flash attention gives at 128x128.
-      ubAllowance = ubSlack ? *ubSlack
-                            : std::max<int64_t>(0, scores[0].ubCapacity -
-                                                          scores[0].ubBytes);
+      const int64_t baselinePeak =
+          std::max(scores[0].ubCube, scores[0].ubVector);
+      const int64_t capacity = scores[0].ubCapacity;
+      const int64_t slack = ubSlack.value_or(0);
+      if (capacity > 0) {
+        const int64_t trusted = capacity + capacity * getUBTrustPercent() / 100;
+        if (baselinePeak <= capacity) {
+          ubRegime = 1;
+          ubLimit = capacity + slack;
+        } else if (baselinePeak <= trusted) {
+          ubRegime = 2;
+          ubLimit = baselinePeak + slack;
+        } else {
+          ubRegime = 3;
+          ubLimit = baselinePeak + slack;
+          ubInventoryLimit = scores[0].ubInventory + slack;
+        }
+      }
     }
 
     // Why the rejected candidates were rejected, counted by error code. A
@@ -751,19 +871,32 @@ void AddDynamicCVPipelinePass::runOnOperation() {
     for (int64_t seed = 0; seed < variantCount; ++seed) {
       VariantScore &score = scores[seed];
 
-      // -3: it compiled and scored, but holds more Unified Buffer live than
-      // the baseline plus what the caller allowed. Counted as a rejection
-      // rather than ranked, so the summary shows how much of the search this
-      // threw away -- and if that is most of it, the answer for this kernel
-      // is that the partition axis has no room, which is worth seeing rather
-      // than inferring from a winner that will not build. Both guards below
-      // run against the baseline rather than against an absolute, so nothing
-      // here is fitted to a kernel; the baseline itself always passes, having
-      // set the reference, so the worst a wrong estimate can do is return it.
-      if (score.accepted && baselineUBPeak &&
-          score.ubBytes > *baselineUBPeak + ubAllowance) {
+      // -3: it compiled and scored, but the Unified Buffer it needs does not
+      // fit the device. Counted as a rejection rather than ranked, so the
+      // summary shows how much of the search this threw away -- and if that is
+      // most of it, the answer for this kernel is that the partition axis has
+      // no room, which is worth seeing rather than inferring from a winner
+      // that will not build.
+      //
+      // Seed 0 is exempt. It is the ordering the pipeline falls back to and it
+      // demonstrably builds, so an estimate that puts it over the capacity is
+      // wrong about the baseline rather than right about the device; throwing
+      // it out would leave the search preferring a candidate to an ordering
+      // that works. The line below says so when it happens, because then every
+      // rejection here is suspect too.
+      if (score.accepted && seed != 0 && ubLimit > 0 &&
+          std::max(score.ubCube, score.ubVector) > ubLimit) {
         score.accepted = false;
         score.errCode = -3;
+      }
+      // -5: it holds more allocations' worth of Unified Buffer than the
+      // untouched pipeline. Only in the third regime, where the peak above has
+      // already been shown not to describe this device, and the exact figure is
+      // all that is left to judge by.
+      if (score.accepted && seed != 0 && ubInventoryLimit > 0 &&
+          score.ubInventory > ubInventoryLimit) {
+        score.accepted = false;
+        score.errCode = -5;
       }
       // -4: the software pipeline was cut into more stages than the
       // baseline's, which the binary compiler refuses as a prologue that
@@ -781,20 +914,51 @@ void AddDynamicCVPipelinePass::runOnOperation() {
 
       ++usable;
       if (seed == 0) {
-        llvm::errs() << "[" << DEBUG_TYPE << "]   baseline: " << score.ubBytes
-                     << " bytes of unified buffer live against a capacity of "
-                     << score.ubCapacity << ", buffer factor " << score.depth
-                     << ", " << score.stages << " pipeline stage(s)"
-                     << "; candidates may spend " << ubAllowance
-                     << " more byte(s) and " << stageSlack.value_or(0)
-                     << " more buffer factor(s). Stage count is not guarded:"
-                     << " the fill and drain it costs are charged in the"
-                     << " estimate, so a deeper candidate has to earn it\n";
+        llvm::errs() << "[" << DEBUG_TYPE
+                     << "]   baseline: unified buffer " << score.ubInventory
+                     << " byte(s) held in " << score.ubCapacity
+                     << "-byte per-core capacity, peak " << score.ubCube
+                     << " on Cube and " << score.ubVector
+                     << " on Vector, deepest multi-buffering x"
+                     << score.ubCopies << "; buffer factor " << score.depth
+                     << ", " << score.stages << " pipeline stage(s)."
+                     << " Candidates may spend " << stageSlack.value_or(0)
+                     << " more buffer factor(s); the stage count is not"
+                        " guarded, since the fill and drain it costs are"
+                        " charged in the estimate\n";
+        // Which rule is in force, and why. Without this the rejections below
+        // are unreadable: the same error code means "over the device" in one
+        // regime and "over the untouched pipeline" in another.
+        llvm::errs() << "[" << DEBUG_TYPE << "]   unified buffer guard: ";
+        if (ubRegime == 0) {
+          llvm::errs() << "off, the hardware profile names no capacity\n";
+        } else if (ubRegime == 1) {
+          llvm::errs() << "the baseline fits the device, so a candidate may"
+                          " hold up to "
+                       << ubLimit << " byte(s) live per core\n";
+        } else if (ubRegime == 2) {
+          llvm::errs() << "the baseline is over the capacity but within "
+                       << getUBTrustPercent()
+                       << "%, so a candidate may hold no more live than it"
+                          " does, "
+                       << ubLimit << " byte(s) per core\n";
+        } else {
+          llvm::errs() << "the estimate puts the baseline more than "
+                       << getUBTrustPercent()
+                       << "% over the capacity, so the peak does not describe"
+                          " this device and the exact figure is guarded too:"
+                          " a candidate may hold no more than "
+                       << ubInventoryLimit << " byte(s) in total, and no more"
+                                              " than "
+                       << ubLimit << " byte(s) live per core. "
+                       << kUBTrustPctEnvVar
+                       << " raises the threshold and turns this off\n";
+        }
       }
       distinctCosts.insert({score.cost, score.second});
       distinctIRs.insert(score.irHash);
-      ranked.push_back({score.cost, score.second, score.ubBytes, seed,
-                        score.stages});
+      ranked.push_back({score.cost, score.second, score.ubInventory,
+                        score.ubBytes, seed, score.stages});
       if (worstCost < score.cost) {
         worstCost = score.cost;
       }
@@ -804,11 +968,17 @@ void AddDynamicCVPipelinePass::runOnOperation() {
       // candidate with a worse total win.
       bool improves = bestSeed < 0;
       bool byTieBreak = false;
+      bool byInventory = false;
       if (!improves) {
         if (totalsAreTied(score.cost, bestCost)) {
           ++tiedCandidates;
-          improves = score.second < bestSecond;
-          byTieBreak = improves;
+          if (totalsAreTied(score.second, bestSecond)) {
+            improves = score.ubInventory < bestInventory;
+            byInventory = improves;
+          } else {
+            improves = score.second < bestSecond;
+            byTieBreak = improves;
+          }
         } else {
           improves = score.cost < bestCost;
         }
@@ -817,14 +987,20 @@ void AddDynamicCVPipelinePass::runOnOperation() {
         bestSeed = seed;
         bestCost = score.cost;
         bestSecond = score.second;
+        bestInventory = score.ubInventory;
         if (byTieBreak) {
           ++tieBreaks;
+        } else if (byInventory) {
+          ++inventoryBreaks;
         }
         llvm::errs() << "[" << DEBUG_TYPE << "]   seed " << seed << ": "
                      << bestCost << " cycles";
         if (byTieBreak) {
           llvm::errs() << " (tied on the total; won on the other bound at "
                        << bestSecond << ")";
+        } else if (byInventory) {
+          llvm::errs() << " (tied on both bounds; holds less unified buffer, "
+                       << bestInventory << " byte(s))";
         }
         llvm::errs() << " (best so far)\n";
       }
@@ -869,8 +1045,10 @@ void AddDynamicCVPipelinePass::runOnOperation() {
       if (tiedCandidates > 0) {
         llvm::errs() << "[" << DEBUG_TYPE << "]   " << tiedCandidates
                      << " candidate(s) tied with the best on the total, "
-                     << tieBreaks << " of which won on the second bound";
-        if (tieBreaks == 0) {
+                     << tieBreaks << " of which won on the second bound and "
+                     << inventoryBreaks
+                     << " on holding less unified buffer";
+        if (tieBreaks == 0 && inventoryBreaks == 0) {
           llvm::errs() << " -- so the ties were real and none of them had more"
                           " room than the incumbent, which is what to expect"
                           " when the best candidate already has the shortest"
@@ -897,14 +1075,15 @@ void AddDynamicCVPipelinePass::runOnOperation() {
             std::get<1>(ranked[i]) == std::get<1>(ranked[i - 1])) {
           continue;
         }
-        llvm::errs() << " " << std::get<3>(ranked[i]) << "("
+        llvm::errs() << " " << std::get<4>(ranked[i]) << "("
                      << std::get<0>(ranked[i]) << "/" << std::get<1>(ranked[i])
-                     << "/" << std::get<2>(ranked[i]) << "B/"
-                     << std::get<4>(ranked[i]) << "st)";
+                     << "/" << std::get<2>(ranked[i]) << "B held/"
+                     << std::get<3>(ranked[i]) << "B peak/"
+                     << std::get<5>(ranked[i]) << "st)";
         ++shown;
       }
-      llvm::errs() << "  [seed(total/second bound/unified buffer/pipeline"
-                      " stages)]\n";
+      llvm::errs() << "  [seed(total/second bound/unified buffer held/peak"
+                      " per core/pipeline stages)]\n";
     } else {
       llvm::errs() << ", none usable; compiling without a variant\n";
     }
@@ -916,10 +1095,13 @@ void AddDynamicCVPipelinePass::runOnOperation() {
       } else if (entry.first == -2) {
         llvm::errs() << "no estimate produced\n";
       } else if (entry.first == -3) {
-        llvm::errs() << "more than the baseline's "
-                     << baselineUBPeak.value_or(0) << " bytes of unified"
-                        " buffer plus its "
-                     << ubAllowance << "-byte allowance\n";
+        llvm::errs() << "a unified buffer peak above the " << ubLimit
+                     << "-byte per-core limit\n";
+      } else if (entry.first == -5) {
+        llvm::errs() << "more unified buffer held than the baseline's "
+                     << ubInventoryLimit << " byte(s), which is guarded"
+                        " because the peak estimate for this kernel is too far"
+                        " above the capacity to judge by\n";
       } else if (entry.first == -4) {
         llvm::errs() << "a larger software-pipeline buffer factor than the"
                         " baseline's "
@@ -947,6 +1129,18 @@ void AddDynamicCVPipelinePass::runOnOperation() {
       moduleOp->setAttr(CVPipeline::kReorderSeed,
                         builder.getI64IntegerAttr(bestSeed));
     }
+  } else {
+    // Nothing named an ordering: no table supplied one, and no search was
+    // asked for. The pipeline therefore compiles its own grouping, which is
+    // the same thing seed 0 names everywhere else here -- so that is what the
+    // report says.
+    //
+    // It used to leave the field at -1, which reads as "no idea what was
+    // compiled" rather than "the baseline", and sent a -1 into the seed table
+    // where a replay then treats it as no usable seed. The status attribute
+    // still says SEARCH_NOT_REQUESTED, so the two halves of the answer stay
+    // separable: the seed is what was compiled, the status is who chose it.
+    report.seed = 0;
   }
 
   ScopedDiagnosticHandler handler(&getContext(), [&](Diagnostic &diag) {
